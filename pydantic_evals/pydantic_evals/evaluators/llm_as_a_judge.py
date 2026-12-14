@@ -47,7 +47,7 @@ class GradingOutput(BaseModel, populate_by_name=True):
 
     reason: str = Field(description=_JUDGE_REASON_DESCRIPTION)
     pass_: bool = Field(validation_alias='pass', serialization_alias='pass')
-    score: float
+    score: float = Field(ge=0, le=1)
 
 
 @dataclass(frozen=True)

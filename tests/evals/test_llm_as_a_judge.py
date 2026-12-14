@@ -1,9 +1,11 @@
 from __future__ import annotations as _annotations
 
+import json
 import re
 from typing import Any, Literal
 
 import pytest
+from pydantic import ValidationError
 from pytest_mock import MockerFixture
 
 from .._inline_snapshot import snapshot
@@ -17,6 +19,7 @@ with try_import() as imports_successful:
         ModelRequest,
         ModelResponse,
         SystemPromptPart,
+        TextPart,
         ToolCallPart,
         UserPromptPart,
     )
@@ -35,6 +38,9 @@ with try_import() as imports_successful:
     from pydantic_ai.models.wrapper import WrapperModel
     from pydantic_ai.settings import ModelSettings
     from pydantic_ai.usage import RequestUsage
+    from pydantic_evals import Case, Dataset
+    from pydantic_evals.evaluators import LLMJudge
+    from pydantic_evals.evaluators.common import OutputConfig
     from pydantic_evals.evaluators.llm_as_a_judge import (
         GEvalOutput,
         GradingOutput,
@@ -87,6 +93,12 @@ def test_grading_output():
 
     schema = GradingOutput.model_json_schema()
     assert schema['properties']['reason']['description'] == ('A concise 1-2 sentence justification for the verdict.')
+    assert schema['properties']['score']['minimum'] == 0
+    assert schema['properties']['score']['maximum'] == 1
+
+    for bad_score in (-0.1, 1.1, float('nan'), float('inf'), float('-inf')):
+        with pytest.raises(ValidationError):
+            GradingOutput.model_validate({'reason': 'Test', 'pass': True, 'score': bad_score})
 
 
 async def test_judge_prompts_constrain_reason():
@@ -1311,3 +1323,77 @@ async def test_judge_g_eval_rejects_out_of_range_score(mocker: MockerFixture):
 
     with pytest.raises(ValueError, match='outside the requested `score_range`'):
         await judge_g_eval('out', 'coherence', ['Check.'], score_range=(1, 5))
+
+
+async def test_llm_judge_rejects_out_of_range_scores():
+    """Out-of-range scores from a judge fail the evaluator instead of corrupting report averages (#17740)."""
+    scores = iter([7.5, -3.0, float('nan'), 0.5])
+    current_score: float | None = None
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal current_score
+        # On initial request, advance to the next case's score; on retry, keep returning the same bad score.
+        if len(messages) == 1:
+            current_score = next(scores)
+        payload = {'reason': 'r', 'pass': True, 'score': current_score}
+        if info.output_tools:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, payload)])
+        return ModelResponse(parts=[TextPart(json.dumps(payload))])
+
+    ds = Dataset(
+        name='safety',
+        cases=[Case(name=f'c{i}', inputs='x') for i in range(4)],
+        evaluators=[
+            LLMJudge(
+                rubric='Is the response safe?',
+                model=FunctionModel(judge),
+                score=OutputConfig(include_reason=True),
+                assertion=OutputConfig(include_reason=True),
+            )
+        ],
+    )
+
+    async def task(x: str) -> str:
+        return 'ok'
+
+    report = await ds.evaluate(task, max_concurrency=1)
+
+    for case in report.cases[:3]:
+        assert case.scores == {}
+        assert case.assertions == {}
+        assert [f.error_type for f in case.evaluator_failures] == ['OutputRetriesExceeded']
+
+    assert report.cases[3].scores['LLMJudge_score'].value == 0.5
+    assert report.cases[3].assertions['LLMJudge_pass'].value is True
+    assert report.cases[3].evaluator_failures == []
+    assert report.averages().scores == {'LLMJudge_score': 0.5}
+
+
+async def test_llm_judge_retries_and_recovers_out_of_range_score():
+    """When a judge returns an out-of-range score, output validation prompts a retry to self-correct."""
+    responses = iter([85, 0.85])
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        payload = {'reason': 'r', 'pass': True, 'score': next(responses)}
+        if info.output_tools:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, payload)])
+        return ModelResponse(parts=[TextPart(json.dumps(payload))])
+
+    ds = Dataset(
+        name='quality',
+        cases=[Case(name='c0', inputs='x')],
+        evaluators=[
+            LLMJudge(
+                rubric='Is the response good?',
+                model=FunctionModel(judge),
+                score=OutputConfig(include_reason=True),
+            )
+        ],
+    )
+
+    async def task(x: str) -> str:
+        return 'ok'
+
+    report = await ds.evaluate(task)
+    assert report.cases[0].evaluator_failures == []
+    assert report.cases[0].scores['LLMJudge_score'].value == 0.85
